@@ -33,7 +33,32 @@ impl H {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.cmd(args).output().expect("spawn resctl")
+        // Redirect to files instead of capturing pipes: on Windows an
+        // auto-spawned daemon grandchild can inherit a pipe write end, so
+        // Command::output() would block waiting for an EOF that never comes.
+        // Files have no such inheritance hazard; we rebuild Output from them.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let out_p = self.home.join(format!(".out-{n}"));
+        let err_p = self.home.join(format!(".err-{n}"));
+        let out_f = std::fs::File::create(&out_p).expect("create out file");
+        let err_f = std::fs::File::create(&err_p).expect("create err file");
+        let status = self
+            .cmd(args)
+            .stdout(std::process::Stdio::from(out_f))
+            .stderr(std::process::Stdio::from(err_f))
+            .status()
+            .expect("spawn resctl");
+        let stdout = std::fs::read(&out_p).unwrap_or_default();
+        let stderr = std::fs::read(&err_p).unwrap_or_default();
+        let _ = std::fs::remove_file(&out_p);
+        let _ = std::fs::remove_file(&err_p);
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
     }
 
     fn json(&self, args: &[&str]) -> Value {
