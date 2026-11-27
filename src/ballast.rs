@@ -9,7 +9,7 @@
 
 use anyhow::{anyhow, Result};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 const MB: usize = 1024 * 1024;
 
@@ -65,7 +65,7 @@ pub fn run_child(chunk_mb: usize) -> Result<()> {
 pub struct BallastCtl {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    ack_rx: std::sync::mpsc::Receiver<String>,
     pub held_mb: u64,
     pub chunk_mb: u64,
     crashed_at: Option<u64>,
@@ -95,10 +95,26 @@ impl BallastCtl {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("no ballast stdout"))?;
+        // Dedicated reader thread: a stuck child can never block the daemon's
+        // mutex-holding tick. cmd() waits on the channel with a timeout instead.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
         Ok(BallastCtl {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            ack_rx: rx,
             held_mb: 0,
             chunk_mb,
             crashed_at: None,
@@ -111,8 +127,10 @@ impl BallastCtl {
         }
         writeln!(self.stdin, "{}", line)?;
         self.stdin.flush()?;
-        let mut ack = String::new();
-        self.stdout.read_line(&mut ack)?;
+        let ack = self
+            .ack_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| anyhow!("ballast ack timeout"))?;
         let v: serde_json::Value = serde_json::from_str(ack.trim())?;
         let held = v["held_mb"]
             .as_u64()
