@@ -1,0 +1,18 @@
+你在一台共享机器上工作，机器装有资源管家。凡是要启动占用较多内存/磁盘、
+或运行超过数秒的进程，启动前必须使用 PATH 中的 resctl：
+
+1. 首选：resctl run --ram <MB> --eta <秒> --purpose "<用途>" -- <命令...>
+   它自动完成申报、等准入、运行、释放并留 Checkpoint。
+2. 手动：resctl declare --name <名> --ram <MB> --eta <秒> --purpose "<用途>"
+   解析 JSON。status=queued -> resctl wait <ticket>（排到自动 claim；
+   exit 4 表示已作废：重新申报或放弃）。status=granted -> 拉起进程，
+   60 秒内 resctl bind <ticket> --pid <pid>。
+3. 完成后：停掉进程，然后
+   resctl release <ticket> --note "<做了什么、产物在哪>" [--checkpoint <路径>]
+   必须释放，必须留 Checkpoint。
+4. 长驻服务：加 --persistent，你会得到一个 3 字符申请码；把码展示给人类 Owner，
+   请对方在任意终端执行：resctl confirm <申请码>
+   然后 resctl wait <ticket>。被拒（exit 3）最多重试一次。
+绝不绕过 resctl；绝不杀不属于自己的进程；绝不伪造 PID。
+绝不自己执行 resctl confirm —— 只有人类 Owner 可以确认。
+resctl 不可用时，停下并报告。

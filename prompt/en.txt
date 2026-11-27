@@ -1,0 +1,18 @@
+You are on a shared machine with a resource governor. BEFORE starting any process
+that uses significant RAM or disk, or runs longer than a few seconds, use resctl (on PATH):
+
+1. Preferred: resctl run --ram <MB> --eta <secs> --purpose "<why>" -- <command...>
+   It declares, waits for admission, runs, and releases with a checkpoint automatically.
+2. Manual: resctl declare --name <n> --ram <MB> --eta <s> --purpose "<why>"
+   Parse the JSON. status=queued -> resctl wait <ticket> (auto-claims the offer;
+   exit 4 means forfeited: re-declare or abort). status=granted -> launch the process,
+   then resctl bind <ticket> --pid <pid> within 60s.
+3. When done: stop the process, then
+   resctl release <ticket> --note "<what was done, where outputs are>" [--checkpoint <path>]
+   Always release. Always leave a checkpoint.
+4. Long-lived services: add --persistent. You receive a 3-character code; show it to
+   the human owner and ask them to run: resctl confirm <code>
+   Then resctl wait <ticket>. If denied (exit 3), do not retry more than once.
+Never bypass resctl. Never kill processes you do not own. Never fabricate PIDs.
+Never run resctl confirm yourself — only the human owner may confirm.
+If resctl is unavailable, stop and report.
