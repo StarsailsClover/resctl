@@ -20,6 +20,10 @@ impl H {
         std::fs::create_dir_all(&home).unwrap();
         let h = H { home };
         h.run(&["init"]);
+        // Keep admission tests independent of the host's live RAM/disk pressure.
+        // Individual tests override these values when they exercise thresholds.
+        h.set("thresholds.ram_max_used_pct", "100");
+        h.set("thresholds.disk_min_free_mb", "1");
         h
     }
 
@@ -104,7 +108,9 @@ impl H {
 impl Drop for H {
     fn drop(&mut self) {
         let _ = self.run(&["daemon", "stop"]);
-        let _ = std::fs::remove_dir_all(&self.home);
+        if std::env::var_os("RESCTL_KEEP_TEST_HOME").is_none() {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
     }
 }
 
@@ -207,6 +213,253 @@ fn threshold_queues() {
     assert_eq!(v["position"], 1);
 }
 
+#[test]
+fn explain_reports_blocker_and_workdir() {
+    let h = H::new("explain");
+    let (total, _) = h.ram();
+    h.set("thresholds.ram_min_free_mb", &total.to_string());
+    let workdir = h.home.to_string_lossy().into_owned();
+    let v = h.json(&[
+        "declare",
+        "--name",
+        "explain-job",
+        "--ram",
+        "64",
+        "--eta",
+        "60",
+        "--purpose",
+        "explain",
+        "--workdir",
+        &workdir,
+    ]);
+    let ticket = v["ticket"].as_str().unwrap().to_string();
+    let e = h.json(&["explain", &ticket]);
+    assert_eq!(e["state"], "queued");
+    assert_eq!(e["workdir"], workdir);
+    assert!(
+        e["admission"]["blocked_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "ram"),
+        "explain should report RAM blocking: {}",
+        e["admission"]
+    );
+    assert_eq!(
+        e["admission"]["disk_root"],
+        e["admission"]["system_disk_root"]
+    );
+    assert!(e["admission"]["disk_free_after_mb"].is_u64());
+    assert!(e["admission"]["system_disk_available_mb"].is_u64());
+    assert!(e["admission"]["system_disk_free_after_mb"].is_u64());
+    assert!(e["admission"]["system_disk_shortfall_mb"].is_u64());
+    assert_eq!(e["optimizer"]["auto_policy"], "conservative-only");
+    assert_eq!(e["optimizer"]["ram_blocked"], true);
+}
+
+#[test]
+fn optimize_plan_exposes_recovered_operations() {
+    let h = H::new("optimize-plan");
+    let v = h.json(&["optimize", "plan", "--preset", "conservative"]);
+    assert_eq!(v["schema"], "resctl.optimize.plan/v1");
+    assert_eq!(v["preset"], "conservative");
+    assert_eq!(v["mask"], "0x08");
+    assert_eq!(v["process_fallback"], false);
+    assert_eq!(v["confirmation_required"], "APPLY");
+    assert_eq!(v["actions"][0]["id"], "purge-low-priority-standby");
+    assert_eq!(v["actions"][0]["operation"]["kind"], "memory_list");
+    assert_eq!(v["actions"][0]["operation"]["command"], 5);
+}
+
+#[test]
+fn optimize_high_risk_plan_requires_strong_token_before_platform_work() {
+    let h = H::new("optimize-confirm");
+    let o = h.run(&[
+        "optimize",
+        "apply",
+        "--preset",
+        "rammap",
+        "--confirm",
+        "APPLY",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        stderr.contains("APPLY-HIGH-RISK"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn status_and_config_expose_optimizer_policy() {
+    let h = H::new("optimize-status");
+    h.set("optimizer.preset", "rammap");
+    h.set("optimizer.enabled", "true");
+    let status = h.json(&["status"]);
+    assert_eq!(status["optimizer"]["preset"], "rammap");
+    assert_eq!(status["optimizer"]["enabled"], true);
+    assert_eq!(status["optimizer"]["auto_policy"], "conservative-only");
+}
+
+#[test]
+fn auto_optimizer_refuses_high_risk_preset_before_platform_work() {
+    let h = H::new("optimize-auto");
+    let (total, _) = h.ram();
+    h.set("optimizer.enabled", "true");
+    h.set("optimizer.preset", "full");
+    h.set("thresholds.ram_min_free_mb", &total.to_string());
+    h.json(&[
+        "declare",
+        "--name",
+        "ram-blocked",
+        "--ram",
+        "64",
+        "--eta",
+        "60",
+        "--purpose",
+        "auto-optimizer-test",
+    ]);
+    sleep_secs(3.0);
+    let status = h.json(&["status"]);
+    assert!(status["optimizer"]["last_attempt_at"].as_u64().unwrap() > 0);
+    let error = status["optimizer"]["last_result"]["error"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        error.contains("restricted to conservative"),
+        "unexpected optimizer result: {}",
+        status["optimizer"]
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn clean_plan_excludes_computer_usage_traces() {
+    let h = H::new("clean-protected");
+    let v = h.json(&[
+        "clean",
+        "scan",
+        "--profile",
+        "deep",
+        "--max-candidates",
+        "1",
+    ]);
+    assert_eq!(v["protected_category"], "computer_usage_traces");
+    assert_eq!(v["permanent_delete"], true);
+    assert_eq!(v["confirmation_required"], "CLEAN");
+    let excluded = v["excluded_rules"].as_array().unwrap();
+    for expected in [
+        "recent_*",
+        "edge_session_*",
+        "chrome_session_*",
+        "event_trace_*",
+        "clipboard_*",
+        "prefetch_1",
+        "web_cache_2",
+    ] {
+        assert!(
+            excluded.iter().any(|value| value == expected),
+            "missing protected rule {expected}: {excluded:?}"
+        );
+    }
+}
+
+#[test]
+fn clean_apply_requires_exact_confirmation_before_reading_plan() {
+    let h = H::new("clean-confirm");
+    let missing = h.home.join("missing-plan.json");
+    let o = h.run(&[
+        "clean",
+        "apply",
+        "--plan",
+        &missing.to_string_lossy(),
+        "--confirm",
+        "DELETE",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("must be exactly CLEAN"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn explain_deduplicates_same_volume_disk_blocker() {
+    let h = H::new("same-disk");
+    h.set("thresholds.disk_min_free_mb", "1000000000");
+    let workdir = h.home.to_string_lossy().into_owned();
+    let v = h.json(&[
+        "declare",
+        "--name",
+        "disk-job",
+        "--ram",
+        "0",
+        "--eta",
+        "60",
+        "--purpose",
+        "same-volume",
+        "--workdir",
+        &workdir,
+    ]);
+    let ticket = v["ticket"].as_str().unwrap().to_string();
+    let e = h.json(&["explain", &ticket]);
+    let blockers = e["admission"]["blocked_by"].as_array().unwrap();
+    assert!(blockers.iter().any(|v| v == "disk"), "{}", e["admission"]);
+    assert!(
+        !blockers.iter().any(|v| v == "system_disk"),
+        "same-volume floor must not be reported twice: {}",
+        e["admission"]
+    );
+    assert_eq!(
+        e["admission"]["disk_root"],
+        e["admission"]["system_disk_root"]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explain_reports_separate_system_disk_blocker() {
+    let tmpfs = std::path::Path::new("/dev/shm");
+    if !tmpfs.is_dir() {
+        return;
+    }
+    let h = H::new("system-disk");
+    h.set("thresholds.disk_min_free_mb", "1000000000");
+    let workdir = tmpfs.to_string_lossy().into_owned();
+    let v = h.json(&[
+        "declare",
+        "--name",
+        "disk-job",
+        "--ram",
+        "0",
+        "--eta",
+        "60",
+        "--purpose",
+        "separate-volume",
+        "--workdir",
+        &workdir,
+    ]);
+    let ticket = v["ticket"].as_str().unwrap().to_string();
+    let e = h.json(&["explain", &ticket]);
+    if e["admission"]["disk_root"] == e["admission"]["system_disk_root"] {
+        // Some containers expose /dev/shm through the root overlay. The
+        // distinct-volume policy is covered by the daemon unit tests.
+        return;
+    }
+    let blockers = e["admission"]["blocked_by"].as_array().unwrap();
+    assert!(blockers.iter().any(|v| v == "disk"), "{}", e["admission"]);
+    assert!(
+        blockers.iter().any(|v| v == "system_disk"),
+        "separate system-volume floor must be reported: {}",
+        e["admission"]
+    );
+    assert_ne!(
+        e["admission"]["disk_root"],
+        e["admission"]["system_disk_root"]
+    );
+}
+
 // R3: promoted ticket can be claimed -> granted.
 #[test]
 fn offer_then_claim() {
@@ -306,6 +559,180 @@ fn persistent_deny() {
     let ticket = v["ticket"].as_str().unwrap().to_string();
     h.json(&["deny", &code]);
     assert_eq!(h.state(&ticket), "denied");
+}
+
+#[test]
+fn persistent_run_detaches_and_survives_daemon_restart() {
+    let h = H::new("persistent-detach");
+    h.set("thresholds.ram_min_free_mb", "1");
+    let wrapper_out = h.home.join("persistent-wrapper.out");
+    let wrapper_err = h.home.join("persistent-wrapper.err");
+    #[cfg(unix)]
+    let (program, child_args) = (
+        "sh",
+        vec![
+            "-c".to_string(),
+            "echo persistent-log-started; sleep 1; exec sleep 30".to_string(),
+        ],
+    );
+    #[cfg(windows)]
+    let (program, child_args) = (
+        "cmd.exe",
+        vec![
+            "/C".to_string(),
+            "echo persistent-log-started& ping.exe -n 30 127.0.0.1 >nul".to_string(),
+        ],
+    );
+    let workdir = h.home.to_string_lossy().into_owned();
+    let mut args = vec![
+        "run".to_string(),
+        "--persistent".to_string(),
+        "--ram".to_string(),
+        "64".to_string(),
+        "--disk".to_string(),
+        "1".to_string(),
+        "--workdir".to_string(),
+        workdir,
+        "--eta".to_string(),
+        "60".to_string(),
+        "--purpose".to_string(),
+        "persistent-detach".to_string(),
+        "--".to_string(),
+        program.to_string(),
+    ];
+    args.extend(child_args);
+    let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut wrapper = h
+        .cmd(&arg_refs)
+        .stdout(std::fs::File::create(&wrapper_out).unwrap())
+        .stderr(std::fs::File::create(&wrapper_err).unwrap())
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let code = loop {
+        let stderr = std::fs::read_to_string(&wrapper_err).unwrap_or_default();
+        if let Some(pos) = stderr.find("resctl confirm ") {
+            let code = stderr[pos + "resctl confirm ".len()..]
+                .chars()
+                .take(3)
+                .collect::<String>();
+            if code.len() == 3 {
+                break code;
+            }
+        }
+        assert!(
+            wrapper.try_wait().unwrap().is_none(),
+            "persistent wrapper exited before confirmation: {}",
+            stderr
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "confirmation code was not emitted: {stderr}"
+        );
+        sleep_secs(0.05);
+    };
+    h.json(&["confirm", &code]);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (ticket, pid) = loop {
+        let status = h.json(&["status"]);
+        if let Some(lease) = status["leases"].as_array().and_then(|leases| {
+            leases
+                .iter()
+                .find(|lease| lease["purpose"] == "persistent-detach")
+        }) {
+            if lease["state"] == "bound" {
+                break (
+                    lease["ticket"].as_str().unwrap().to_string(),
+                    lease["pid"].as_u64().unwrap() as u32,
+                );
+            }
+        }
+        if let Some(status) = wrapper.try_wait().unwrap() {
+            panic!(
+                "persistent wrapper exited before bind: status={status}; stderr={}; log={}",
+                std::fs::read_to_string(&wrapper_err).unwrap_or_default(),
+                std::fs::read_dir(h.home.join("logs"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "persistent lease did not bind"
+        );
+        sleep_secs(0.05);
+    };
+
+    let log_path = h.home.join("logs").join(format!("{ticket}.log"));
+    let log_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let log_has_output = std::fs::read_to_string(&log_path)
+            .map(|log| log.contains("persistent-log-started"))
+            .unwrap_or(false);
+        if log_has_output {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < log_deadline,
+            "persistent log did not receive child output"
+        );
+        sleep_secs(0.05);
+    }
+
+    h.run(&["daemon", "stop"]);
+    sleep_secs(0.5);
+    let status = h.json(&["status"]);
+    let recovered = status["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lease| lease["ticket"] == ticket)
+        .expect("persistent lease missing after daemon restart");
+    assert_eq!(recovered["state"], "bound");
+    assert_eq!(recovered["pid"].as_u64().unwrap() as u32, pid);
+
+    wrapper.kill().unwrap();
+    let _ = wrapper.wait();
+    sleep_secs(2.0);
+    let after_wrapper = h.json(&["status"]);
+    let after_wrapper_lease = after_wrapper["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lease| lease["ticket"] == ticket)
+        .expect("persistent lease missing after wrapper exit");
+    assert_eq!(
+        after_wrapper_lease["state"], "bound",
+        "persistent child died with the wrapper: {after_wrapper_lease}"
+    );
+
+    #[cfg(windows)]
+    {
+        let pid_arg = pid.to_string();
+        let tree = Command::new("taskkill.exe")
+            .args(["/PID", pid_arg.as_str(), "/T", "/F"])
+            .output()
+            .expect("run taskkill");
+        assert!(
+            tree.status.success(),
+            "persistent test process tree cleanup failed: {}",
+            String::from_utf8_lossy(&tree.stderr)
+        );
+    }
+    h.json(&[
+        "release",
+        &ticket,
+        "--kill",
+        "--note",
+        "persistent detachment test cleanup",
+    ]);
 }
 
 // R6: ballast pre-occupies; whitelist draws it while general budget is full.
@@ -453,6 +880,6 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 #[cfg(unix)]
-unsafe fn libc_kill(pid: i32, sig: i32) {
-    kill(pid, sig);
+unsafe fn libc_kill(pid: i32, sig: i32) -> i32 {
+    kill(pid, sig)
 }

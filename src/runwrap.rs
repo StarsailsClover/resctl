@@ -7,7 +7,8 @@ use crate::client;
 use crate::paths::Paths;
 use crate::proto::Req;
 use anyhow::Result;
-use std::process::Command;
+use std::fs::OpenOptions;
+use std::process::{Command, Stdio};
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -16,6 +17,7 @@ pub fn run(
     name_hint: Option<String>,
     ram_mb: u64,
     disk_mb: u64,
+    workdir: &str,
     eta_secs: u64,
     purpose: &str,
     persistent: bool,
@@ -41,6 +43,7 @@ pub fn run(
             purpose: purpose.to_string(),
             pid: None,
             persistent,
+            workdir: workdir.to_string(),
             session: session.to_string(),
             caller_pid: std::process::id(),
         },
@@ -69,8 +72,51 @@ pub fn run(
         other => anyhow::bail!("unexpected admission status {other}"),
     }
 
-    let mut child = Command::new(&argv[0]).args(&argv[1..]).spawn()?;
+    let log_path = if persistent {
+        paths.ensure_dirs()?;
+        Some(paths.logs.join(format!("{ticket}.log")))
+    } else {
+        None
+    };
+    let make_command = |breakaway_from_job: bool| -> Result<Command> {
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]).current_dir(workdir);
+        if persistent {
+            let log_path = log_path.as_ref().expect("persistent log path");
+            let stdout = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)?;
+            let stderr = stdout.try_clone()?;
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr));
+            client::configure_detached_command(&mut command, breakaway_from_job);
+        }
+        Ok(command)
+    };
+    let mut child = if persistent {
+        match make_command(true)?.spawn() {
+            Ok(child) => child,
+            Err(error) if error.raw_os_error() == Some(5) => {
+                eprintln!(
+                    "[resctl] warning: persistent process could not break away from the parent Job; retrying detached without job breakaway"
+                );
+                make_command(false)?.spawn()?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        make_command(false)?.spawn()?
+    };
     let pid = child.id();
+    if let Some(log_path) = &log_path {
+        eprintln!(
+            "[resctl] persistent process pid {pid}; log: {}",
+            log_path.display()
+        );
+    }
     if let Err(e) = client::call(
         paths,
         Req::Bind {

@@ -1,18 +1,32 @@
 You are on a shared machine with a resource governor. BEFORE starting any process
 that uses significant RAM or disk, or runs longer than a few seconds, use resctl (on PATH):
 
-1. Preferred: resctl run --ram <MB> --eta <secs> --purpose "<why>" -- <command...>
+1. Preferred: resctl run --ram <MB> [--disk <MB>] [--workdir "<task output dir>"] --eta <secs> --purpose "<why>" -- <command...>
    It declares, waits for admission, runs, and releases with a checkpoint automatically.
-2. Manual: resctl declare --name <n> --ram <MB> --eta <s> --purpose "<why>"
+   workdir must be the directory the task actually writes; disk headroom is measured on that volume.
+2. Manual: resctl declare --name <n> --ram <MB> [--disk <MB>] [--workdir "<task output dir>"] --eta <s> --purpose "<why>"
    Parse the JSON. status=queued -> resctl wait <ticket> (auto-claims the offer;
    exit 4 means forfeited: re-declare or abort). status=granted -> launch the process,
    then resctl bind <ticket> --pid <pid> within 60s.
+   Diagnose blockers with: resctl explain <ticket>. blocked_by values are ram,
+   disk (target volume), and system_disk (resctl state volume); the system floor
+   applies even when the task targets another volume.
 3. When done: stop the process, then
    resctl release <ticket> --note "<what was done, where outputs are>" [--checkpoint <path>]
    Always release. Always leave a checkpoint.
 4. Long-lived services: add --persistent. You receive a 3-character code; show it to
    the human owner and ask them to run: resctl confirm <code>
    Then resctl wait <ticket>. If denied (exit 3), do not retry more than once.
+   `resctl run --persistent` detaches the service from the calling terminal and writes
+   stdout/stderr to <resctl-data>/logs/<ticket>.log. Terminal exit and daemon restart
+   must not stop it; stop it explicitly with resctl release <ticket> --kill.
+5. Threshold maintenance is automatic. You may inspect it with:
+   resctl optimize plan --preset conservative
+   resctl clean scan --profile deep
+   Never run `resctl optimize apply`, `full`, `rammap`, or `clean apply` without an
+   explicit owner instruction. Automatic cleanup permanently excludes all computer
+   usage traces, including cookies, history, sessions, clipboard, recent items, event
+   logs, and prefetch. Maintenance never permits killing processes or bypassing admission.
 Never bypass resctl. Never kill processes you do not own. Never fabricate PIDs.
 Never run resctl confirm yourself — only the human owner may confirm.
-If resctl is unavailable, stop and report.
+If resctl is unavailable, stop and report. Do not bypass a queue by calling Docker, WSL, cargo, or node directly.

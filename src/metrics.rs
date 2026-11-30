@@ -2,6 +2,7 @@
 // Copyright (C) 2026 StarsailsClover
 //! System metrics via sysinfo (Linux + Windows).
 
+use crate::paths::simplify_path;
 use std::path::Path;
 use sysinfo::{Disks, Pid, ProcessStatus, ProcessesToUpdate, System};
 
@@ -58,10 +59,11 @@ impl Metrics {
 
     /// Free space (MB) on the disk holding `path` (longest mount-point match).
     pub fn disk_avail_mb(&self, path: &Path) -> u64 {
+        let path = simplify_path(path);
         let mut best: Option<(usize, u64)> = None;
         for d in self.disks.list() {
-            let mp = d.mount_point();
-            let matches = path.starts_with(mp) || mp == Path::new("/");
+            let mp = simplify_path(d.mount_point());
+            let matches = path.starts_with(mp.as_ref()) || mp == Path::new("/");
             if matches {
                 let len = mp.as_os_str().len();
                 if best.map(|(l, _)| len > l).unwrap_or(true) {
@@ -69,7 +71,26 @@ impl Metrics {
                 }
             }
         }
-        best.map(|(_, v)| v).unwrap_or(u64::MAX / 2)
+        // Unknown mounts must fail closed; treating them as unlimited would
+        // let tasks bypass the disk floor.
+        best.map(|(_, v)| v).unwrap_or(0)
+    }
+
+    /// Stable key for the volume holding `path` (longest mount-point match).
+    pub fn disk_key(&self, path: &Path) -> Option<String> {
+        let path = simplify_path(path);
+        let mut best: Option<(usize, String)> = None;
+        for d in self.disks.list() {
+            let mp = simplify_path(d.mount_point());
+            let matches = path.starts_with(mp.as_ref()) || mp == Path::new("/");
+            if matches {
+                let len = mp.as_os_str().len();
+                if best.as_ref().map(|(l, _)| len > *l).unwrap_or(true) {
+                    best = Some((len, mp.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        best.map(|(_, key)| key)
     }
 
     /// (rss_mb, start_time_secs) if the process exists and is not a zombie.

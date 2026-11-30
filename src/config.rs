@@ -2,6 +2,8 @@
 // Copyright (C) 2026 StarsailsClover
 //! Owner configuration (TOML).
 
+use crate::cleanup::CleanProfile;
+use crate::optimize::MemoryPreset;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -68,6 +70,22 @@ pub struct DaemonCfg {
     pub poll_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OptimizerCfg {
+    /// Auto-run maintenance when RAM or disk crosses the configured threshold.
+    pub enabled: bool,
+    /// Auto mode only accepts conservative; full/rammap remain manual-only.
+    pub preset: MemoryPreset,
+    pub cooldown_secs: u64,
+    pub min_shortfall_mb: u64,
+    /// Auto-delete verified cache/temp rules when a disk falls below its floor.
+    pub cleanup_enabled: bool,
+    pub cleanup_profile: CleanProfile,
+    pub cleanup_cooldown_secs: u64,
+    pub cleanup_max_candidates: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -78,6 +96,7 @@ pub struct Config {
     pub prealloc: Prealloc,
     pub ballast: BallastCfg,
     pub daemon: DaemonCfg,
+    pub optimizer: OptimizerCfg,
 }
 
 impl Default for Thresholds {
@@ -141,6 +160,20 @@ impl Default for BallastCfg {
 impl Default for DaemonCfg {
     fn default() -> Self {
         Self { poll_secs: 2 }
+    }
+}
+impl Default for OptimizerCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preset: MemoryPreset::Conservative,
+            cooldown_secs: 300,
+            min_shortfall_mb: 64,
+            cleanup_enabled: true,
+            cleanup_profile: CleanProfile::Deep,
+            cleanup_cooldown_secs: 900,
+            cleanup_max_candidates: 50_000,
+        }
     }
 }
 

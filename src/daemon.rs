@@ -5,9 +5,11 @@
 
 use crate::ballast::BallastCtl;
 use crate::checkpoint;
+use crate::cleanup;
 use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::model::*;
+use crate::optimize;
 use crate::paths::{now_secs, Paths};
 use crate::proto::{Envelope, Req, Resp};
 use anyhow::Result;
@@ -15,6 +17,7 @@ use fs2::FileExt;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub struct Inner {
@@ -27,12 +30,41 @@ pub struct Inner {
     pub paths: Paths,
     pub token: String,
     pub dirty: bool,
+    pub last_optimizer_at: u64,
+    pub last_optimizer: Option<serde_json::Value>,
+    pub last_cleanup_at: u64,
+    pub last_cleanup: Option<serde_json::Value>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Persisted {
     leases: Vec<Lease>,
     queue: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct AdmissionDecision {
+    allowed: bool,
+    pool: Option<Pool>,
+    blocked_by: Vec<String>,
+    workdir: String,
+    disk_root: Option<String>,
+    ram_used_mb: u64,
+    ram_budget_mb: u64,
+    ram_committed_mb: u64,
+    ram_requested_mb: u64,
+    ram_shortfall_mb: u64,
+    disk_available_mb: u64,
+    disk_free_after_mb: u64,
+    disk_committed_mb: u64,
+    disk_requested_mb: u64,
+    disk_min_free_mb: u64,
+    disk_shortfall_mb: u64,
+    system_disk_root: Option<String>,
+    system_disk_available_mb: u64,
+    system_disk_committed_mb: u64,
+    system_disk_free_after_mb: u64,
+    system_disk_shortfall_mb: u64,
 }
 
 impl Inner {
@@ -67,37 +99,246 @@ impl Inner {
         self.dirty = false;
     }
 
-    fn commitments(&self) -> (u64, u64) {
-        let mut ram = 0u64;
-        let mut disk = 0u64;
-        for l in self.leases.values() {
-            ram += l.committed_ram_mb();
-            disk += l.committed_disk_mb();
-        }
-        (ram, disk)
+    fn ram_commitments_mb(&self) -> u64 {
+        self.leases.values().map(|l| l.committed_ram_mb()).sum()
     }
 
-    /// Admission: projected usage must stay within every threshold.
-    /// Whitelisted names draw the ballast (prealloc) pool first.
-    fn admit(&self, name: &str, ram: u64, disk: u64) -> Option<Pool> {
+    fn disk_commitments_mb(&self, workdir: &str) -> u64 {
+        let target_key = self.metrics.disk_key(Path::new(workdir));
+        self.leases
+            .values()
+            .filter(|l| {
+                let lease_key = self.metrics.disk_key(Path::new(&l.workdir));
+                match (&target_key, &lease_key) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+            })
+            .map(|l| l.committed_disk_mb())
+            .sum()
+    }
+
+    /// Explain and evaluate projected usage for the task's target volume.
+    fn evaluate(&self, name: &str, ram: u64, disk: u64, workdir: &str) -> AdmissionDecision {
         let total = self.metrics.total_ram_mb();
         let budget = self.cfg.ram_budget_mb(total);
         let used = self.metrics.used_ram_mb();
-        let (cr, cd) = self.commitments();
-        let disk_avail = self.metrics.disk_avail_mb(&self.paths.state);
-        let disk_ok = disk_avail.saturating_sub(cd + disk) >= self.cfg.thresholds.disk_min_free_mb;
-        if !disk_ok {
-            return None;
-        }
+        let ram_committed = self.ram_commitments_mb();
+        let disk_committed = self.disk_commitments_mb(workdir);
+        let disk_avail = self.metrics.disk_avail_mb(Path::new(workdir));
+        let disk_root = self.metrics.disk_key(Path::new(workdir));
+        let system_disk_root = self.metrics.disk_key(&self.paths.state);
+        let system_disk_avail = self.metrics.disk_avail_mb(&self.paths.state);
+        let same_disk = disk_root == system_disk_root;
+        let system_disk_committed = if same_disk {
+            disk_committed
+        } else {
+            self.disk_commitments_mb(&self.paths.state.to_string_lossy())
+        };
+        let ram_projected = used.saturating_add(ram_committed).saturating_add(ram);
+        let disk_free_after = disk_avail.saturating_sub(disk_committed.saturating_add(disk));
+        let system_disk_free_after = if same_disk {
+            disk_free_after
+        } else {
+            system_disk_avail.saturating_sub(system_disk_committed)
+        };
+        let disk_min_free = self.cfg.thresholds.disk_min_free_mb;
+        let disk_ok = disk_free_after >= disk_min_free;
+        let system_disk_ok = system_disk_free_after >= disk_min_free;
         let held = self.ballast.as_ref().map(|b| b.held_mb).unwrap_or(0);
-        if self.cfg.prealloc.enabled && self.cfg.whitelist_match(name) && ram > 0 && held >= ram {
-            return Some(Pool::Prealloc);
-        }
-        if used + cr + ram <= budget {
-            Some(Pool::General)
+        let prealloc_ok =
+            self.cfg.prealloc.enabled && self.cfg.whitelist_match(name) && ram > 0 && held >= ram;
+        let ram_ok = ram_projected <= budget || prealloc_ok;
+        let pool = if disk_ok && system_disk_ok && ram_ok {
+            if prealloc_ok {
+                Some(Pool::Prealloc)
+            } else {
+                Some(Pool::General)
+            }
         } else {
             None
+        };
+        let mut blocked_by = Vec::new();
+        if !ram_ok {
+            blocked_by.push("ram".to_string());
         }
+        blocked_by.extend(disk_blockers(
+            disk_free_after,
+            system_disk_free_after,
+            same_disk,
+            disk_min_free,
+        ));
+        AdmissionDecision {
+            allowed: pool.is_some(),
+            pool,
+            blocked_by,
+            workdir: workdir.to_string(),
+            disk_root,
+            ram_used_mb: used,
+            ram_budget_mb: budget,
+            ram_committed_mb: ram_committed,
+            ram_requested_mb: ram,
+            ram_shortfall_mb: ram_projected.saturating_sub(budget),
+            disk_available_mb: disk_avail,
+            disk_free_after_mb: disk_free_after,
+            disk_committed_mb: disk_committed,
+            disk_requested_mb: disk,
+            disk_min_free_mb: disk_min_free,
+            disk_shortfall_mb: disk_min_free.saturating_sub(disk_free_after),
+            system_disk_root,
+            system_disk_available_mb: system_disk_avail,
+            system_disk_committed_mb: system_disk_committed,
+            system_disk_free_after_mb: system_disk_free_after,
+            system_disk_shortfall_mb: disk_min_free.saturating_sub(system_disk_free_after),
+        }
+    }
+
+    fn optimizer_view(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.cfg.optimizer.enabled,
+            "preset": self.cfg.optimizer.preset,
+            "auto_policy": "conservative-only",
+            "cooldown_secs": self.cfg.optimizer.cooldown_secs,
+            "min_shortfall_mb": self.cfg.optimizer.min_shortfall_mb,
+            "last_attempt_at": self.last_optimizer_at,
+            "last_result": &self.last_optimizer,
+            "cleanup": self.cleanup_view(),
+        })
+    }
+
+    fn cleanup_view(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.cfg.optimizer.enabled && self.cfg.optimizer.cleanup_enabled,
+            "profile": self.cfg.optimizer.cleanup_profile,
+            "cooldown_secs": self.cfg.optimizer.cleanup_cooldown_secs,
+            "max_candidates": self.cfg.optimizer.cleanup_max_candidates,
+            "protected_category": "computer_usage_traces",
+            "last_attempt_at": self.last_cleanup_at,
+            "last_result": &self.last_cleanup,
+        })
+    }
+
+    fn maybe_auto_optimize(&mut self, now: u64) {
+        let cfg = self.cfg.optimizer.clone();
+        if !cfg.enabled {
+            return;
+        }
+        if self.last_optimizer_at != 0
+            && now.saturating_sub(self.last_optimizer_at) < cfg.cooldown_secs
+        {
+            return;
+        }
+
+        let total = self.metrics.total_ram_mb();
+        let budget = self.cfg.ram_budget_mb(total);
+        let committed = self.ram_commitments_mb();
+        let max_shortfall = self
+            .metrics
+            .used_ram_mb()
+            .saturating_add(committed)
+            .saturating_sub(budget);
+        if max_shortfall < cfg.min_shortfall_mb {
+            return;
+        }
+
+        self.last_optimizer_at = now;
+        let (success, result) = match optimize::apply_auto(cfg.preset) {
+            Ok(report) => {
+                let success = report.success;
+                (
+                    success,
+                    serde_json::to_value(report)
+                        .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),
+                )
+            }
+            Err(error) => (
+                false,
+                serde_json::json!({
+                    "trigger": "auto",
+                    "preset": cfg.preset,
+                    "success": false,
+                    "error": error.to_string(),
+                }),
+            ),
+        };
+        self.event(
+            "optimizer_auto",
+            "-",
+            serde_json::json!({
+                "success": success,
+                "shortfall_mb": max_shortfall,
+                "result": &result,
+            }),
+        );
+        self.last_optimizer = Some(result);
+        self.metrics.refresh_memory();
+    }
+
+    fn maybe_auto_cleanup(&mut self, now: u64) {
+        let cfg = self.cfg.optimizer.clone();
+        if !cfg.enabled || !cfg.cleanup_enabled || !cleanup::supported() {
+            return;
+        }
+        if self.last_cleanup_at != 0
+            && now.saturating_sub(self.last_cleanup_at) < cfg.cleanup_cooldown_secs
+        {
+            return;
+        }
+
+        let disk_avail = self.metrics.disk_avail_mb(&self.paths.state);
+        if disk_avail >= self.cfg.thresholds.disk_min_free_mb {
+            return;
+        }
+
+        self.last_cleanup_at = now;
+        let result = cleanup::scan(
+            cfg.cleanup_profile,
+            cfg.cleanup_max_candidates,
+            optimize::platform_is_elevated(),
+        )
+        .and_then(|plan| {
+            let files = plan.total_files;
+            let bytes = plan.total_bytes;
+            let scan_errors = plan.scan_errors;
+            cleanup::apply_delete(&plan).map(|report| {
+                serde_json::json!({
+                    "trigger": "auto",
+                    "profile": report.profile,
+                    "success": report.bytes_processed > 0 || report.attempted == 0,
+                    "partial": report.succeeded > 0 && report.failed > 0,
+                    "files": files,
+                    "reclaimable_bytes": bytes,
+                    "scan_errors": scan_errors,
+                    "attempted": report.attempted,
+                    "succeeded": report.succeeded,
+                    "failed": report.failed,
+                    "bytes_processed": report.bytes_processed,
+                    "protected_category": report.protected_category,
+                })
+            })
+        });
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => serde_json::json!({
+                "trigger": "auto",
+                "profile": cfg.cleanup_profile,
+                "success": false,
+                "error": error.to_string(),
+                "protected_category": "computer_usage_traces",
+            }),
+        };
+        let success = value["success"].as_bool().unwrap_or(false);
+        self.event(
+            "cleanup_auto",
+            "-",
+            serde_json::json!({
+                "success": success,
+                "disk_available_mb": disk_avail,
+                "result": &value,
+            }),
+        );
+        self.last_cleanup = Some(value);
+        self.metrics.refresh_disks();
     }
 
     fn grant(&mut self, ticket: &str, pool: Pool) {
@@ -221,11 +462,11 @@ impl Inner {
             self.queue.clone()
         };
         for t in candidates {
-            let (name, ram, disk) = {
+            let (name, ram, disk, workdir) = {
                 let l = &self.leases[&t];
-                (l.name.clone(), l.ram_mb, l.disk_mb)
+                (l.name.clone(), l.ram_mb, l.disk_mb, l.workdir.clone())
             };
-            if let Some(pool) = self.admit(&name, ram, disk) {
+            if let Some(pool) = self.evaluate(&name, ram, disk, &workdir).pool {
                 self.offer(&t, pool);
                 break; // one offer per tick; offered quota is re-checked at claim
             }
@@ -386,6 +627,8 @@ impl Inner {
             }
         }
 
+        self.maybe_auto_optimize(now);
+        self.maybe_auto_cleanup(now);
         self.promote();
 
         // ballast lifecycle
@@ -432,6 +675,7 @@ fn handle(inner: &mut Inner, req: Req) -> Resp {
             purpose,
             pid,
             persistent,
+            workdir,
             session,
             caller_pid,
         } => {
@@ -451,6 +695,7 @@ fn handle(inner: &mut Inner, req: Req) -> Resp {
                 name.clone(),
                 ram_mb,
                 disk_mb,
+                workdir,
                 purpose,
                 eta_secs,
                 now,
@@ -491,7 +736,8 @@ fn handle(inner: &mut Inner, req: Req) -> Resp {
                     "hint": format!("ask the human owner to run: resctl confirm {code}"),
                 }));
             }
-            let pool = inner.admit(&name, ram_mb, disk_mb);
+            let decision = inner.evaluate(&name, ram_mb, disk_mb, &lease.workdir);
+            let pool = decision.pool;
             inner.leases.insert(id.clone(), lease);
             match pool {
                 Some(pool) => {
@@ -536,7 +782,10 @@ fn handle(inner: &mut Inner, req: Req) -> Resp {
                 );
                 return Resp::ok(declare_view(inner, &ticket));
             }
-            match inner.admit(&l.name, l.ram_mb, l.disk_mb) {
+            match inner
+                .evaluate(&l.name, l.ram_mb, l.disk_mb, &l.workdir)
+                .pool
+            {
                 Some(pool) => {
                     inner.grant(&ticket, pool);
                     inner.persist();
@@ -618,6 +867,35 @@ fn handle(inner: &mut Inner, req: Req) -> Resp {
             Some(l) => Resp::ok(l.public_view(now)),
             None => Resp::err(format!("unknown ticket {ticket}")),
         },
+        Req::Explain { ticket } => match inner.leases.get(&ticket) {
+            Some(l) => {
+                let mut v = l.public_view(now);
+                v["position"] =
+                    serde_json::json!(inner.queue.iter().position(|t| t == &ticket).map(|p| p + 1));
+                let decision = inner.evaluate(&l.name, l.ram_mb, l.disk_mb, &l.workdir);
+                let ram_blocked = decision.blocked_by.iter().any(|reason| reason == "ram");
+                v["admission"] = serde_json::to_value(&decision).unwrap_or(serde_json::Value::Null);
+                v["optimizer"] = inner.optimizer_view();
+                v["optimizer"]["ram_blocked"] = serde_json::json!(ram_blocked);
+                v["optimizer"]["recommended"] = if ram_blocked {
+                    serde_json::json!("resctl optimize plan --preset conservative")
+                } else {
+                    serde_json::Value::Null
+                };
+                let disk_blocked = decision
+                    .blocked_by
+                    .iter()
+                    .any(|reason| reason == "disk" || reason == "system_disk");
+                v["optimizer"]["cleanup"]["disk_blocked"] = serde_json::json!(disk_blocked);
+                v["optimizer"]["cleanup"]["recommended"] = if disk_blocked {
+                    serde_json::json!("resctl clean scan --profile deep")
+                } else {
+                    serde_json::Value::Null
+                };
+                Resp::ok(v)
+            }
+            None => Resp::err(format!("unknown ticket {ticket}")),
+        },
         Req::Confirm { code, caller_pid } => {
             inner
                 .confirm_attempts
@@ -646,7 +924,10 @@ fn handle(inner: &mut Inner, req: Req) -> Resp {
                 }
                 Some(ticket) => {
                     let l = inner.leases[&ticket].clone();
-                    match inner.admit(&l.name, l.ram_mb, l.disk_mb) {
+                    match inner
+                        .evaluate(&l.name, l.ram_mb, l.disk_mb, &l.workdir)
+                        .pool
+                    {
                         Some(pool) => {
                             inner.grant(&ticket, pool);
                             inner.event(
@@ -751,6 +1032,22 @@ fn handle(inner: &mut Inner, req: Req) -> Resp {
     }
 }
 
+fn disk_blockers(
+    target_free_after: u64,
+    system_free_after: u64,
+    same_disk: bool,
+    min_free: u64,
+) -> Vec<String> {
+    let mut blocked = Vec::new();
+    if target_free_after < min_free {
+        blocked.push("disk".to_string());
+    }
+    if !same_disk && system_free_after < min_free {
+        blocked.push("system_disk".to_string());
+    }
+    blocked
+}
+
 fn do_bind(inner: &mut Inner, ticket: &str, pid: u32) -> Result<()> {
     let l = inner
         .leases
@@ -806,6 +1103,8 @@ fn do_bind(inner: &mut Inner, ticket: &str, pid: u32) -> Result<()> {
 fn declare_view(inner: &Inner, ticket: &str) -> serde_json::Value {
     let l = &inner.leases[ticket];
     let mut v = l.public_view(now_secs());
+    v["admission"] = serde_json::to_value(inner.evaluate(&l.name, l.ram_mb, l.disk_mb, &l.workdir))
+        .unwrap_or(serde_json::Value::Null);
     v["status"] = serde_json::json!(l.state);
     if l.state == LeaseState::Queued {
         v["position"] =
@@ -831,6 +1130,7 @@ fn status_view(inner: &Inner) -> serde_json::Value {
         .filter_map(|(i, t)| {
             inner.leases.get(t).map(|l| {
             serde_json::json!({"ticket": t, "position": i + 1, "name": l.name, "ram_mb": l.ram_mb,
+                "disk_mb": l.disk_mb, "workdir": l.workdir,
                 "waiting_secs": l.queued_at.map(|q| now.saturating_sub(q))})
         })
         })
@@ -847,12 +1147,48 @@ fn status_view(inner: &Inner) -> serde_json::Value {
         .filter(|l| l.state.is_active())
         .map(|l| l.public_view(now))
         .collect();
+    let mut roots = vec![inner.paths.state.to_string_lossy().into_owned()];
+    roots.extend(
+        inner
+            .leases
+            .values()
+            .filter(|l| l.state.is_active())
+            .map(|l| l.workdir.clone()),
+    );
+    let mut disk_roots: Vec<(Option<String>, String)> = Vec::new();
+    for root in roots {
+        let key = inner.metrics.disk_key(Path::new(&root));
+        let already_seen = disk_roots
+            .iter()
+            .any(|(existing, sample)| match (&key, existing) {
+                (Some(current), Some(previous)) => current == previous,
+                (None, None) => &root == sample,
+                _ => false,
+            });
+        if !already_seen {
+            disk_roots.push((key, root));
+        }
+    }
+    let disks: Vec<serde_json::Value> = disk_roots
+        .into_iter()
+        .map(|(key, root)| {
+            let disk_root = key.unwrap_or_else(|| root.clone());
+            serde_json::json!({
+                "root": disk_root,
+                "sample_path": root,
+                "available_mb": inner.metrics.disk_avail_mb(Path::new(&root)),
+                "min_free_mb": inner.cfg.thresholds.disk_min_free_mb,
+            })
+        })
+        .collect();
     serde_json::json!({
         "daemon_pid": std::process::id(),
         "ram": {"total_mb": total, "used_mb": inner.metrics.used_ram_mb(),
                 "available_mb": inner.metrics.available_ram_mb(), "budget_mb": inner.cfg.ram_budget_mb(total)},
         "disk": {"available_mb": inner.metrics.disk_avail_mb(&inner.paths.state),
                  "min_free_mb": inner.cfg.thresholds.disk_min_free_mb},
+        "disks": disks,
+        "optimizer": inner.optimizer_view(),
         "ballast": {"held_mb": inner.ballast.as_ref().map(|b| b.held_mb).unwrap_or(0),
                     "desired_mb": inner.ballast_desired(),
                     "enabled": inner.cfg.prealloc.enabled,
@@ -1031,6 +1367,10 @@ pub fn run() -> Result<()> {
         paths: paths.clone(),
         token: token.clone(),
         dirty: true,
+        last_optimizer_at: 0,
+        last_optimizer: None,
+        last_cleanup_at: 0,
+        last_cleanup: None,
     }));
     {
         let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1066,4 +1406,34 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::disk_blockers;
+
+    #[test]
+    fn same_volume_disk_floor_is_reported_once() {
+        assert_eq!(
+            disk_blockers(100, 100, true, 2048),
+            vec!["disk".to_string()]
+        );
+    }
+
+    #[test]
+    fn distinct_target_and_system_volumes_are_reported_separately() {
+        assert_eq!(
+            disk_blockers(100, 100, false, 2048),
+            vec!["disk".to_string(), "system_disk".to_string()]
+        );
+        assert_eq!(
+            disk_blockers(4096, 100, false, 2048),
+            vec!["system_disk".to_string()]
+        );
+        assert_eq!(
+            disk_blockers(100, 4096, false, 2048),
+            vec!["disk".to_string()]
+        );
+        assert!(disk_blockers(4096, 4096, false, 2048).is_empty());
+    }
 }

@@ -60,6 +60,8 @@ pub struct Lease {
     pub pid_start: Option<u64>,
     pub ram_mb: u64,
     pub disk_mb: u64,
+    #[serde(default = "default_workdir")]
+    pub workdir: String,
     pub purpose: String,
     pub eta_secs: u64,
     pub actual_peak_mb: u64,
@@ -81,6 +83,12 @@ pub struct Lease {
     pub caller_pid: Option<u32>,
 }
 
+fn default_workdir() -> String {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".into())
+}
+
 impl Lease {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -90,6 +98,7 @@ impl Lease {
         name: String,
         ram_mb: u64,
         disk_mb: u64,
+        workdir: String,
         purpose: String,
         eta_secs: u64,
         now: u64,
@@ -104,6 +113,7 @@ impl Lease {
             pid_start: None,
             ram_mb,
             disk_mb,
+            workdir,
             purpose,
             eta_secs,
             actual_peak_mb: 0,
@@ -157,6 +167,7 @@ impl Lease {
             "pid": self.pid,
             "ram_mb": self.ram_mb,
             "disk_mb": self.disk_mb,
+            "workdir": self.workdir,
             "purpose": self.purpose,
             "eta_secs": self.eta_secs,
             "actual_peak_mb": self.actual_peak_mb,

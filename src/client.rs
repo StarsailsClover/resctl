@@ -29,7 +29,7 @@ fn try_connect(info: &DaemonInfo) -> Option<TcpStream> {
     TcpStream::connect(("127.0.0.1", info.port)).ok()
 }
 
-fn spawn_daemon() -> Result<()> {
+fn daemon_command() -> Command {
     let exe = std::env::var("RESCTL_BIN")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::env::current_exe().unwrap_or_else(|_| "resctl".into()));
@@ -39,13 +39,60 @@ fn spawn_daemon() -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    cmd
+}
+
+pub fn configure_detached_command(cmd: &mut Command, breakaway_from_job: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0); // survive terminal hangup
+        let _ = breakaway_from_job;
+        cmd.process_group(0);
     }
-    cmd.spawn().context("failed to spawn resctl daemon")?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Console hosts such as PowerShell can exit immediately under
+        // DETACHED_PROCESS. CREATE_NO_WINDOW keeps them headless without
+        // removing the console process environment they expect.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let mut flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+        if breakaway_from_job {
+            flags |= CREATE_BREAKAWAY_FROM_JOB;
+        }
+        cmd.creation_flags(flags);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (cmd, breakaway_from_job);
+    }
+}
+
+fn spawn_daemon() -> Result<()> {
+    let mut cmd = daemon_command();
+    configure_detached_command(&mut cmd, true);
+    #[cfg(windows)]
+    {
+        if let Err(error) = cmd.spawn() {
+            if error.raw_os_error() != Some(5) {
+                return Err(error).context("failed to spawn resctl daemon");
+            }
+            eprintln!(
+                "[resctl] warning: daemon could not break away from the parent Job; retrying detached without job breakaway"
+            );
+            let mut fallback = daemon_command();
+            configure_detached_command(&mut fallback, false);
+            fallback.spawn().context("failed to spawn resctl daemon")?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn().context("failed to spawn resctl daemon")?;
+        Ok(())
+    }
 }
 
 pub fn connect(paths: &Paths) -> Result<(TcpStream, String)> {

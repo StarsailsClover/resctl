@@ -4,19 +4,24 @@
 
 mod ballast;
 mod checkpoint;
+mod cleanup;
 mod client;
 mod config;
 mod daemon;
 mod metrics;
 mod model;
+mod optimize;
 mod paths;
 mod proto;
 mod runwrap;
 
 use clap::{Parser, Subcommand};
+use cleanup::CleanProfile;
 use client::{call, exit_for_status, print_json};
+use optimize::MemoryPreset;
 use paths::Paths;
 use proto::Req;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -44,6 +49,8 @@ enum Cmd {
         ram: u64,
         #[arg(long, default_value_t = 0)]
         disk: u64,
+        #[arg(long = "workdir", alias = "disk-root")]
+        workdir: Option<PathBuf>,
         #[arg(long)]
         eta: u64,
         #[arg(long)]
@@ -63,6 +70,8 @@ enum Cmd {
         ram: u64,
         #[arg(long, default_value_t = 0)]
         disk: u64,
+        #[arg(long = "workdir", alias = "disk-root")]
+        workdir: Option<PathBuf>,
         #[arg(long)]
         eta: u64,
         #[arg(long)]
@@ -106,6 +115,18 @@ enum Cmd {
     Status,
     /// Inspect one ticket.
     Ticket { ticket: String },
+    /// Explain the current admission blockers for a ticket.
+    Explain { ticket: String },
+    /// Plan or apply audited Windows memory maintenance.
+    Optimize {
+        #[command(subcommand)]
+        action: OptimizeCmd,
+    },
+    /// Scan or apply verified temporary-file cleanup rules.
+    Clean {
+        #[command(subcommand)]
+        action: CleanCmd,
+    },
     /// Owner: approve a persistent lease with its 3-char code.
     Confirm { code: String },
     /// Owner: deny a persistent lease.
@@ -155,11 +176,59 @@ enum DaemonCmd {
     Status,
 }
 
+#[derive(Subcommand)]
+enum OptimizeCmd {
+    /// Show the exact memory operations without changing the system.
+    Plan {
+        #[arg(long, value_enum, default_value = "conservative")]
+        preset: MemoryPreset,
+    },
+    /// Apply a preset after an elevation check and explicit confirmation.
+    Apply {
+        #[arg(long, value_enum, default_value = "conservative")]
+        preset: MemoryPreset,
+        #[arg(long, default_value = "")]
+        confirm: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CleanCmd {
+    /// Build a deletion plan without changing the filesystem.
+    Scan {
+        #[arg(long, value_enum, default_value = "deep")]
+        profile: CleanProfile,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value_t = 50_000)]
+        max_candidates: usize,
+    },
+    /// Permanently delete candidates from a previously reviewed plan.
+    Apply {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long, default_value = "")]
+        confirm: String,
+    },
+}
+
 fn session_of(cli: &Cli) -> String {
     cli.session
         .clone()
         .or_else(|| std::env::var("RESCTL_SESSION").ok())
         .unwrap_or_else(|| "default".into())
+}
+
+fn resolve_workdir(path: Option<PathBuf>) -> anyhow::Result<String> {
+    let path = match path {
+        Some(path) => path,
+        None => std::env::current_dir()?,
+    };
+    let path = paths::simplify_path(&path.canonicalize()?).into_owned();
+    if !path.is_dir() {
+        anyhow::bail!("workdir is not a directory: {}", path.display());
+    }
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn main() -> ExitCode {
@@ -244,23 +313,30 @@ fn main() -> ExitCode {
         Cmd::Run {
             ram,
             disk,
+            workdir,
             eta,
             purpose,
             persistent,
             name,
             cmd,
-        } => runwrap::run(
-            &paths, &session, name, ram, disk, eta, &purpose, persistent, &cmd, pretty,
-        ),
+        } => {
+            let workdir = resolve_workdir(workdir)?;
+            runwrap::run(
+                &paths, &session, name, ram, disk, &workdir, eta, &purpose, persistent, &cmd,
+                pretty,
+            )
+        }
         Cmd::Declare {
             name,
             ram,
             disk,
+            workdir,
             eta,
             purpose,
             pid,
             persistent,
         } => {
+            let workdir = resolve_workdir(workdir)?;
             let v = call(
                 &paths,
                 Req::Declare {
@@ -271,6 +347,7 @@ fn main() -> ExitCode {
                     purpose,
                     pid,
                     persistent,
+                    workdir,
                     session,
                     caller_pid: std::process::id(),
                 },
@@ -331,6 +408,54 @@ fn main() -> ExitCode {
         }
         Cmd::Ticket { ticket } => {
             let v = call(&paths, Req::Ticket { ticket })?;
+            print_json(&v, pretty);
+            Ok(0)
+        }
+        Cmd::Explain { ticket } => {
+            let v = call(&paths, Req::Explain { ticket })?;
+            print_json(&v, pretty);
+            Ok(0)
+        }
+        Cmd::Optimize { action } => {
+            let v = match action {
+                OptimizeCmd::Plan { preset } => optimize::plan_view(preset),
+                OptimizeCmd::Apply { preset, confirm } => {
+                    let report = optimize::apply_manual(preset, &confirm)?;
+                    optimize::append_audit(&paths.events, &report)?;
+                    serde_json::to_value(report)?
+                }
+            };
+            print_json(&v, pretty);
+            Ok(0)
+        }
+        Cmd::Clean { action } => {
+            let v = match action {
+                CleanCmd::Scan {
+                    profile,
+                    output,
+                    max_candidates,
+                } => {
+                    let plan =
+                        cleanup::scan(profile, max_candidates, optimize::platform_is_elevated())?;
+                    if let Some(path) = output {
+                        cleanup::write_plan(&path, &plan)?;
+                        let mut view = cleanup::plan_view(&plan);
+                        view["plan_path"] = serde_json::json!(path);
+                        view
+                    } else {
+                        cleanup::plan_view(&plan)
+                    }
+                }
+                CleanCmd::Apply { plan, confirm } => {
+                    if confirm != "CLEAN" {
+                        anyhow::bail!("confirmation token must be exactly CLEAN");
+                    }
+                    let plan = cleanup::read_plan(&plan)?;
+                    let report = cleanup::apply_delete(&plan)?;
+                    cleanup::append_audit(&paths.events, &report)?;
+                    serde_json::to_value(report)?
+                }
+            };
             print_json(&v, pretty);
             Ok(0)
         }

@@ -16,6 +16,7 @@ pub enum Req {
         purpose: String,
         pid: Option<u32>,
         persistent: bool,
+        workdir: String,
         session: String,
         caller_pid: u32,
     },
@@ -39,6 +40,9 @@ pub enum Req {
     },
     Status,
     Ticket {
+        ticket: String,
+    },
+    Explain {
         ticket: String,
     },
     Confirm {

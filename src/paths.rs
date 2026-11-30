@@ -2,7 +2,27 @@
 // Copyright (C) 2026 StarsailsClover
 //! Filesystem layout. `RESCTL_HOME` overrides everything (used by tests).
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+
+/// Convert Windows verbatim paths from `canonicalize()` into normal Win32
+/// paths for storage, display, and disk mount-point matching.
+pub fn simplify_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        let raw = path.as_os_str().to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return Cow::Owned(PathBuf::from(rest));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\??\") {
+            return Cow::Owned(PathBuf::from(rest));
+        }
+    }
+    Cow::Borrowed(path)
+}
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -10,6 +30,7 @@ pub struct Paths {
     pub state: PathBuf,
     pub events: PathBuf,
     pub checkpoints: PathBuf,
+    pub logs: PathBuf,
     pub daemon_info: PathBuf,
     pub lock: PathBuf,
 }
@@ -23,6 +44,7 @@ impl Paths {
                 state: root.join("state.json"),
                 events: root.join("events.jsonl"),
                 checkpoints: root.join("checkpoints"),
+                logs: root.join("logs"),
                 daemon_info: root.join("daemon.json"),
                 lock: root.join("daemon.lock"),
             };
@@ -38,6 +60,7 @@ impl Paths {
             state: data_root.join("state.json"),
             events: data_root.join("events.jsonl"),
             checkpoints: data_root.join("checkpoints"),
+            logs: data_root.join("logs"),
             daemon_info: data_root.join("daemon.json"),
             lock: data_root.join("daemon.lock"),
         }
@@ -48,6 +71,7 @@ impl Paths {
             self.config.parent().unwrap(),
             self.state.parent().unwrap(),
             &self.checkpoints,
+            &self.logs,
         ] {
             std::fs::create_dir_all(p)?;
         }
@@ -79,4 +103,22 @@ pub fn iso_utc(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::simplify_path;
+    use std::path::Path;
+
+    #[test]
+    fn verbatim_windows_paths_are_simplified() {
+        assert_eq!(
+            simplify_path(Path::new(r"\\?\C:\workspace")),
+            Path::new(r"C:\workspace")
+        );
+        assert_eq!(
+            simplify_path(Path::new(r"\\?\UNC\server\share\workspace")),
+            Path::new(r"\\server\share\workspace")
+        );
+    }
 }
